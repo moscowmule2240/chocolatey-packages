@@ -1,9 +1,10 @@
 # antigravity-ide
 
-Community-maintained Chocolatey package for **Google Antigravity IDE** — Google's
-agentic, agent-first AI IDE that integrates AI agents across the editor, terminal, and
-browser (powered by Gemini 3). It downloads the official `Antigravity IDE.exe` from
-Google's servers at install time.
+Community-maintained Chocolatey package for **[Google Antigravity IDE](https://antigravity.google/product/antigravity-ide/)** — the standalone
+desktop editor surface of Google Antigravity,
+offering tab autocompletion, natural language code commands, and a context-aware,
+configurable agent across the editor, terminal, and browser. It downloads the official
+`Antigravity IDE.exe` from Google's servers at install time.
 
 > **Relationship to other Antigravity packages:** since Antigravity 2.0, Google ships
 > the platform as separate downloads ([official download page](https://antigravity.google/download)):
@@ -12,8 +13,8 @@ Google's servers at install time.
 > standalone **IDE** download (`Antigravity IDE.exe`), distinct from the `antigravity`
 > main-app build (`Antigravity-x64.exe`). In 1.x, `antigravity` *was* the IDE.
 >
-> This package is **not** affiliated with or endorsed by Google. "Antigravity",
-> "Gemini" and "Google" are trademarks of Google LLC.
+> This package is **not** affiliated with or endorsed by Google. "Antigravity" and
+> "Google" are trademarks of Google LLC.
 
 ## Updating to a new upstream version
 
