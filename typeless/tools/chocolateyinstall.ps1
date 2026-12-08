@@ -3,10 +3,10 @@
 # Per-architecture installers. Kept in sync by ../update.ps1 (AU).
 # The checksums are the sha512 digests published in upstream's own electron-builder
 # update feeds (latest.yml / arm64.yml) - the same ones the app's updater verifies.
-$url64         = 'https://typeless-static.com/desktop-release/Typeless-2.14.0-x64-Setup.exe'
-$checksum64    = '2c9694fe1abf41246207e2e381dcca5a604c0b8b41795d48d346dd03a0a313b50f21107c9e8042f5704483bd418446ed9e98596d203b9ff65b7c232cf16fabc7'
-$urlArm64      = 'https://typeless-static.com/desktop-release/Typeless-2.14.0-arm64-Setup.exe'
-$checksumArm64 = '94516035b5106a6324eeecd3520a28ba3f5f7243db0fa901ba6b7e33bc6947278487fa76144f62de853fa5b2ba7de6ee9296aa7bf3f95edf82f88ede7769ad42'
+$url64         = 'https://typeless-static.com/desktop-release/Typeless-2.15.0-x64-Setup.exe'
+$checksum64    = 'f925536edb2e37674f7590b1c7d01683cd1359545544e18f16459134c094d1d0c138fc4e6fe8fd4d538c5c02d9843352028d56f6e381cd8a1a49ee097fc63d90'
+$urlArm64      = 'https://typeless-static.com/desktop-release/Typeless-2.15.0-arm64-Setup.exe'
+$checksumArm64 = 'f9740940b31baf749f06daa1a025567df0d5b712cf95b8724ca5375266ddfcf8b14501e6dddd9ac1c6ecab06216ca87c9bdad174938f5bbf27367ef7ee4f89da'
 
 # Detect ARM64 even when Chocolatey runs as an x64 (emulated) process on ARM hardware.
 $isArm64 = ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') -or ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64')
