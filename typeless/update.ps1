@@ -12,8 +12,13 @@
   /desktop/<platform>/download, a redirect resolved client-side).
 
   Taking the filename and hash straight from the feed means no artifact name is
-  guessed, and there is no need to download ~270 MB of installers just to re-hash
-  them - these are the same hashes the app's own updater verifies against.
+  guessed. The feed and the installers come from the same place, though, so its
+  hash proves nothing about who built them. When the feed names a newer version,
+  au_BeforeUpdate downloads both installers and packages them only if each one
+  matches the feed's hash, carries a valid Authenticode signature from the pinned
+  signer, and names this version and product in its version resource
+  (scripts/UpstreamVerification.psm1). That is the only time the ~400 MB are
+  downloaded; runs with nothing new download nothing.
 
   Keeps BOTH the windows-x64 and windows-arm64 url/checksum in sync (the package
   picks the right one at install time), plus the nuspec <version>.
@@ -27,6 +32,7 @@
 #>
 Import-Module AU
 Import-Module (Join-Path $PSScriptRoot '../scripts/ChocoUpdate.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot '../scripts/UpstreamVerification.psm1') -Force
 
 $ErrorActionPreference = 'Stop'
 
@@ -97,6 +103,17 @@ function global:au_GetLatest {
         throw "Architecture feeds disagree: latest.yml is $($x64.Version) but arm64.yml is $($arm.Version). Likely a partially-published release; will retry on the next run."
     }
 
+    # The installers do not name their architecture in anything signed (every one is
+    # a 32-bit PE file), so the file names are what ties each feed to its
+    # architecture. They are also written into the install script, so nothing but
+    # the exact expected name is accepted.
+    foreach ($pair in @(@{ Feed = $x64; Arch = 'x64' }, @{ Feed = $arm; Arch = 'arm64' })) {
+        $expected = "Typeless-$($pair.Feed.Version)-$($pair.Arch)-Setup.exe"
+        if (-not ($pair.Feed.File -ceq $expected)) {
+            throw "The $($pair.Arch) feed names '$($pair.Feed.File)', expected '$expected'."
+        }
+    }
+
     return @{
         Version       = $x64.Version
         URL64         = "$ReleaseBase/$($x64.File)"
@@ -106,12 +123,36 @@ function global:au_GetLatest {
     }
 }
 
+function global:au_BeforeUpdate {
+    $packageId   = 'typeless'
+    $subject     = @{ CN = 'Simply LLC'; O = 'Simply LLC'; S = 'California'; C = 'US' }
+    $productName = 'Typeless'
+
+    # Before the first download, so a version that already failed is not fetched
+    # again for either architecture.
+    Assert-NoRecordedFailure -PackageId $packageId -Version $Latest.Version -Checks @(
+        @{ Arch = 'x64';   UpstreamHash = $Latest.Checksum64 }
+        @{ Arch = 'arm64'; UpstreamHash = $Latest.ChecksumArm64 }
+    )
+
+    # Each download has to match the hash the feed names for it, so equal hashes
+    # in the feed are the only way one file ends up packaged as both. Checked
+    # before downloading and not recorded: once upstream fixes one side, the
+    # other side's record would block the corrected version.
+    Assert-DistinctHashes -Hash64 $Latest.Checksum64 -HashArm64 $Latest.ChecksumArm64
+
+    $Latest.Checksum64 = Invoke-InstallerVerification -PackageId $packageId -Version $Latest.Version -Arch 'x64' `
+        -Url $Latest.URL64 -ExpectedHash $Latest.Checksum64 -Algorithm SHA512 -Subject $subject -ProductName $productName
+    $Latest.ChecksumArm64 = Invoke-InstallerVerification -PackageId $packageId -Version $Latest.Version -Arch 'arm64' `
+        -Url $Latest.URLArm64 -ExpectedHash $Latest.ChecksumArm64 -Algorithm SHA512 -Subject $subject -ProductName $productName
+}
+
 function global:au_SearchReplace {
     Get-DualArchSearchReplace -Latest $Latest
 }
 
-# Checksums come from the upstream feed (see au_GetLatest), so disable AU's own
-# checksum step - it would re-download both installers to recompute them.
+# The checksums are the feed's, confirmed against the downloads in au_BeforeUpdate,
+# so disable AU's own checksum step - it would download both installers again.
 # -NoReadme: AU otherwise overwrites the nuspec <description> with the package
 # folder's README.md (minus its first 2 lines). The nuspec carries a hand-curated,
 # user-facing <description>, so opt out of that behaviour.

@@ -18,6 +18,7 @@
 #>
 Import-Module AU
 Import-Module (Join-Path $PSScriptRoot '../scripts/ChocoUpdate.psm1') -Force
+Import-Module (Join-Path $PSScriptRoot '../scripts/UpstreamVerification.psm1') -Force
 
 $ErrorActionPreference = 'Stop'
 
@@ -82,19 +83,35 @@ function global:au_GetLatest {
 
 function global:au_BeforeUpdate {
     # Runs only when a newer version is found, so the ~200 MB installers are
-    # downloaded for hashing only on a real update (not on every no-op run).
-    $Latest.Checksum64    = Get-RemoteChecksum $Latest.URL64
-    $Latest.ChecksumArm64 = Get-RemoteChecksum $Latest.URLArm64
-
+    # downloaded only on a real update (not on every no-op run).
+    #
     # The installed IDE verifies its installer against the service's sha256hash,
-    # so the package does the same: a download that hashes differently is not
-    # the installer the release names, and must not be packaged.
-    if ($Latest.Checksum64 -ne $Latest.ServiceSha256) {
-        throw "windows-x64 installer hashes to $($Latest.Checksum64), the update service names $($Latest.ServiceSha256)"
-    }
-    if ($Latest.ChecksumArm64 -ne $Latest.ServiceSha256Arm64) {
-        throw "windows-arm64 installer hashes to $($Latest.ChecksumArm64), the update service names $($Latest.ServiceSha256Arm64)"
-    }
+    # so the package does the same. The service and the installers are the
+    # vendor's own delivery path, though, so each installer must also carry a
+    # valid Authenticode signature from the pinned signer and name this version
+    # and product in its version resource (scripts/UpstreamVerification.psm1).
+    $packageId   = 'antigravity-ide'
+    $subject     = @{ CN = 'Google LLC'; O = 'Google LLC'; S = 'California'; C = 'US' }
+    $productName = 'Antigravity IDE'
+
+    # Before the first download, so a version that already failed is not fetched
+    # again for either architecture.
+    Assert-NoRecordedFailure -PackageId $packageId -Version $Latest.Version -Checks @(
+        @{ Arch = 'x64';   UpstreamHash = $Latest.ServiceSha256 }
+        @{ Arch = 'arm64'; UpstreamHash = $Latest.ServiceSha256Arm64 }
+    )
+
+    # Nothing signed names the architecture (both installers are 32-bit Inno Setup
+    # stubs), so the one check left is that one file is not packaged as both.
+    # Each download has to match the hash the service names for it, so this is
+    # checked on those hashes before downloading, and not recorded: once upstream
+    # fixes one side, the other side's record would block the corrected version.
+    Assert-DistinctHashes -Hash64 $Latest.ServiceSha256 -HashArm64 $Latest.ServiceSha256Arm64
+
+    $Latest.Checksum64 = Invoke-InstallerVerification -PackageId $packageId -Version $Latest.Version -Arch 'x64' `
+        -Url $Latest.URL64 -ExpectedHash $Latest.ServiceSha256 -Algorithm SHA256 -Subject $subject -ProductName $productName
+    $Latest.ChecksumArm64 = Invoke-InstallerVerification -PackageId $packageId -Version $Latest.Version -Arch 'arm64' `
+        -Url $Latest.URLArm64 -ExpectedHash $Latest.ServiceSha256Arm64 -Algorithm SHA256 -Subject $subject -ProductName $productName
 }
 
 function global:au_SearchReplace {

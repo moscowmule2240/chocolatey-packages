@@ -9,7 +9,8 @@ file holds the rules every change follows.
 - `<package-id>/` — one directory per package: the nuspec, `tools/` (install scripts),
   `update.ps1` (AU updater) and `README.md` (upstream, maintenance notes, verification).
 - `scripts/` — PowerShell modules shared by the updaters; `tests/` — their Pester tests.
-- `.github/workflows/_update-package.yml` — the update job every package runs;
+- `.github/workflows/_update-package.yml` — the update jobs every package runs, split so
+  the test install runs without publishing credentials;
   `update-<package-id>.yml` — each package's caller (schedule, concurrency, secret);
   `test.yml` — the Pester suite.
 - `docs/superpowers/` — design specs, implementation plans and reports. Not part of the

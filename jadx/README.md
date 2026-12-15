@@ -13,6 +13,14 @@ used: no distribution that was checked ships it — Scoop and Homebrew both use
 the standard archive — and it would add ~25 MB of JRE for users who almost
 always already have Java.
 
+## Signature check
+
+None. jadx publishes no signature, no checksum file and no GitHub attestation for
+its release archive (checked 2026-12-16). The update therefore trusts the GitHub
+release as it is: the checksum is the asset's `digest`, and anyone who can publish a
+release upstream can get a package built. The packages that can be checked are
+listed in the root README, "What each update verifies".
+
 ## Java
 
 jadx requires 64-bit Java 11 or later, and this package declares no Java

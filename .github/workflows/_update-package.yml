@@ -2,12 +2,30 @@ name: Update package (reusable)
 
 # The update job shared by every package. Each package's workflow
 # (update-<id>.yml) calls this with its directory, and sets the schedule, the
-# concurrency group, `contents: write` and CHOCO_API_KEY. The job detects a
-# new upstream release with the package's update.ps1, repacks and
-# test-installs it, publishes it to the Chocolatey community feed, and commits
-# the version bump back to the repository. A dry run stops before the push: it
-# runs everything through the test install and the Chocolatey status check, and
-# neither pushes the package nor commits.
+# concurrency group, `contents: write` and CHOCO_API_KEY.
+#
+# The work is split so that third-party installer code never runs where a
+# publishing secret or a write token is reachable, and nothing that job produces
+# is trusted later:
+#
+#   preflight  checks the API key and write access. Runs no upstream code.
+#   records    restores the failure records of earlier runs and passes on only
+#              the entries that pass a strict pattern, as text.
+#   au         restores the AU module from the cache or installs it from
+#              PSGallery, and uploads only its files. Nothing to steal; build
+#              checks the files against the pinned tree hash.
+#   build      detects a new upstream release with the package's update.ps1,
+#              which checks the upstream files' signatures before AU packs, and
+#              uploads the package with its SHA-256 as a job output. Read-only
+#              token, no publishing secret, no vendor installer runs here; the
+#              one Chocolatey package it installs is pinned.
+#   test       test-installs the uploaded package. Read-only token, no secret,
+#              no outputs, no cache.
+#   publish    checks the package against build's outputs, checks the Chocolatey
+#              status, pushes and commits the version bump.
+#
+# A dry run stops in publish after the status check: it neither pushes the
+# package nor commits.
 
 on:
   workflow_call:
@@ -25,21 +43,26 @@ on:
       CHOCO_API_KEY:
         required: true
 
+# Matches the built-in pwsh shell (same .ps1 wrapper, $ErrorActionPreference =
+# 'stop' and $LASTEXITCODE tail) while adding -NoProfile so runner or user
+# profiles are never loaded during steps.
+defaults:
+  run:
+    shell: pwsh -NoProfile -Command ". '{0}'"
+
+env:
+  PKG_DIR: ${{ inputs.package }}
+  AU_VERSION: '2022.10.24'
+  # SHA-256 of the ordinal-sorted "<sha256>  <relative-path>\n" manifest of
+  # AU 2022.10.24's 33 module files (excluding root PSGetModuleInfo.xml). The
+  # only reference build trusts for the AU module.
+  AU_TREE_SHA256: '1561c9c0f28f08f63f7d5eb9c286bf8abca5bbcfdef0155ae7064f3d0793b4b3'
+
 jobs:
-  update:
-    runs-on: windows-latest
-    defaults:
-      run:
-        # Matches the built-in pwsh shell (same .ps1 wrapper,
-        # $ErrorActionPreference = 'stop' and $LASTEXITCODE tail) while adding
-        # -NoProfile so runner or user profiles are never loaded during steps.
-        shell: pwsh -NoProfile -Command ". '{0}'"
-    env:
-      PKG_DIR: ${{ inputs.package }}
-      AU_VERSION: '2022.10.24'
-      # SHA-256 of the ordinal-sorted "<sha256>  <relative-path>\n" manifest of
-      # AU 2022.10.24's 33 module files (excluding root PSGetModuleInfo.xml).
-      AU_TREE_SHA256: '1561c9c0f28f08f63f7d5eb9c286bf8abca5bbcfdef0155ae7064f3d0793b4b3'
+  preflight:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v6   # current major; Node 24 (v4 ran on the deprecated Node 20)
@@ -70,12 +93,61 @@ jobs:
             exit 1
           }
 
+  # The failure records live in the Actions cache, which any job of an earlier
+  # run could have written, including a test job running a hostile installer.
+  # They are restored here, in a job with nothing to steal, and only names that
+  # match the record pattern, with one short line of text each, reach build.
+  records:
+    needs: preflight
+    runs-on: windows-latest
+    permissions: {}
+    outputs:
+      list: ${{ steps.list.outputs.list }}
+    steps:
+      - name: Restore failure records
+        uses: actions/cache/restore@v6
+        with:
+          path: ${{ runner.temp }}/upstream-check-failures
+          # '-run-' ends the package id, so one package's prefix cannot match
+          # another id that starts with the same letters.
+          key: upstream-check-failures-${{ inputs.package }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: upstream-check-failures-${{ inputs.package }}-run-
+
+      - name: Validate failure records
+        id: list
+        env:
+          RECORD_DIR: ${{ runner.temp }}/upstream-check-failures
+        run: |
+          # Always starts with 'records:' (see scripts/UpstreamVerification.psm1).
+          $entries = @()
+          foreach ($file in @(Get-ChildItem -LiteralPath $env:RECORD_DIR -File -Force -ErrorAction SilentlyContinue)) {
+            if ($file.Name -cnotmatch '^[a-z0-9.-]+_[0-9.]+_[a-z0-9]+_[0-9a-f]{16}\.txt\z') {
+              Write-Host "::warning::Ignoring an unexpected file in the failure records: $($file.Name)"
+              continue
+            }
+            $text = [System.IO.File]::ReadAllText($file.FullName)
+            $text = ($text -creplace '[^\x20-\x7E]', ' ' -creplace '[;=%]', ' ').Trim()
+            if ($text.Length -gt 300) { $text = $text.Substring(0, 300) }
+            $entries += "$($file.Name)=$text"
+          }
+          Write-Host "$($entries.Count) failure record(s) for $env:PKG_DIR"
+          "list=records:$($entries -join ';')" | Out-File $env:GITHUB_OUTPUT -Append
+
+  # AU comes from the Actions cache or PSGallery. Any job of an earlier run,
+  # including a test job running a hostile installer, can write a cache entry,
+  # and restoring one unpacks a tar that may write anywhere on the runner. The
+  # restore runs here, in a job with nothing to steal; build takes only the
+  # module files and checks them against AU_TREE_SHA256 in this file, never
+  # against anything this job reports.
+  au:
+    needs: preflight
+    runs-on: windows-latest
+    permissions: {}
+    steps:
       # AU has not released since 2022.10.24, while PSGallery intermittently
-      # returns HTTP 403/404 to shared GitHub-hosted runners. Restore before
-      # installing and save right after verification (before choco install or
-      # test-install runs third-party installers) so later steps in this job
-      # cannot modify the cached directory before save or discard a good
-      # install on failure.
+      # returns HTTP 403/404 to shared GitHub-hosted runners, so a verified
+      # install is cached. The check here only decides whether to reinstall;
+      # build checks the files again before importing them.
       - name: Resolve AU module path
         id: au-path
         run: |
@@ -188,17 +260,141 @@ jobs:
           path: ${{ steps.au-path.outputs.dir }}
           key: ${{ steps.au-cache.outputs.cache-primary-key }}
 
-      - name: Install Chocolatey tools (checksum + validation)
+      # Only the files the tree hash covers. PSGetModuleInfo.xml, which
+      # Install-PSResource adds, is left out; build rejects any file the hash
+      # does not cover.
+      - name: Pack AU module
+        env:
+          AU_MODULE_DIR: ${{ steps.au-path.outputs.dir }}
+          ARCHIVE: ${{ runner.temp }}/au-module.zip
+        run: |
+          $root = [System.IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $env:AU_MODULE_DIR).Path)
+          $zip = [System.IO.Compression.ZipFile]::Open($env:ARCHIVE, 'Create')
+          try {
+            foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Force)) {
+              $rel = [System.IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
+              if ($rel -eq 'PSGetModuleInfo.xml') { continue }
+              [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $file.FullName, $rel)
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+      - name: Upload AU module
+        uses: actions/upload-artifact@v6
+        with:
+          name: au-module
+          path: ${{ runner.temp }}/au-module.zip
+          retention-days: 1
+          if-no-files-found: error
+
+  build:
+    needs: [records, au]
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    outputs:
+      found: ${{ steps.pkg.outputs.found }}
+      id: ${{ steps.pkg.outputs.id }}
+      version: ${{ steps.pkg.outputs.version }}
+      artifact-sha256: ${{ steps.pkg.outputs.sha256 }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      # The archive comes from the au job, which may have restored a hostile
+      # cache entry, so nothing in it is trusted: the entry names are checked
+      # before anything is written, the files are hashed in a scratch directory
+      # against AU_TREE_SHA256, and only then copied to where Import-Module
+      # finds them. A mismatch fails the run; there is no fallback here.
+      - name: Download AU module
+        uses: actions/download-artifact@v6
+        with:
+          name: au-module
+          path: ${{ runner.temp }}/au-artifact
+
+      - name: Check and install AU module
+        env:
+          ARCHIVE: ${{ runner.temp }}/au-artifact/au-module.zip
+          SCRATCH: ${{ runner.temp }}/au-check
+        run: |
+          $docs = [Environment]::GetFolderPath('MyDocuments')
+          if (-not $docs) {
+            Write-Error "Could not resolve MyDocuments folder for CurrentUser PowerShell modules."
+            exit 1
+          }
+          $auDir = [System.IO.Path]::Combine($docs, 'PowerShell', 'Modules', 'AU', $env:AU_VERSION)
+          if (Test-Path -LiteralPath $auDir) {
+            Write-Error "$auDir already exists before the checked copy."
+            exit 1
+          }
+
+          # Names: relative, '/'-separated, no empty, '.' or '..' segment, no
+          # hidden file, no directory entry.
+          $segment = '[A-Za-z0-9_-][A-Za-z0-9._-]*'
+          New-Item -ItemType Directory -Path $env:SCRATCH -Force | Out-Null
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($env:ARCHIVE)
+          try {
+            foreach ($entry in $zip.Entries) {
+              if ($entry.FullName -cnotmatch "^$segment(/$segment)*\z") {
+                Write-Error "The AU archive holds an unexpected entry: $($entry.FullName)"
+                exit 1
+              }
+            }
+            foreach ($entry in $zip.Entries) {
+              $target = Join-Path $env:SCRATCH $entry.FullName
+              New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $false)
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+          # The same manifest as in the au job, over every file this time.
+          $root = [System.IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $env:SCRATCH).Path)
+          $entries = [System.Collections.Generic.List[string]]::new()
+          foreach ($file in (Get-ChildItem -LiteralPath $root -Recurse -File -Force)) {
+            $rel = [System.IO.Path]::GetRelativePath($root, $file.FullName).Replace('\', '/')
+            $sha = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            $entries.Add("$sha  $rel")
+          }
+          $sorted = $entries.ToArray()
+          [System.Array]::Sort($sorted, [System.StringComparer]::Ordinal)
+          $manifest = ($sorted -join "`n") + "`n"
+          $actual = [System.Convert]::ToHexString(
+            [System.Security.Cryptography.SHA256]::HashData([System.Text.Encoding]::UTF8.GetBytes($manifest))
+          ).ToLowerInvariant()
+          if ($actual -ne $env:AU_TREE_SHA256) {
+            Write-Error "The AU archive's tree hash is $actual ($($sorted.Length) files), expected $env:AU_TREE_SHA256."
+            exit 1
+          }
+
+          New-Item -ItemType Directory -Path $auDir -Force | Out-Null
+          Copy-Item -Path (Join-Path $root '*') -Destination $auDir -Recurse -Force
+          $env:AU_VERIFIED_DIR = [System.IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $auDir).Path)
+          & pwsh -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command '$avail = @(Get-Module -Name AU -ListAvailable); if ($avail.Count -ne 1) { throw "Expected exactly one available AU module, found $($avail.Count): $($avail.ModuleBase -join '', '')" }; $m = Import-Module -Name AU -RequiredVersion $env:AU_VERSION -PassThru -ErrorAction Stop; if ([System.IO.Path]::TrimEndingDirectorySeparator((Resolve-Path -LiteralPath $m.ModuleBase).Path) -ne $env:AU_VERIFIED_DIR) { throw "Loaded AU from unexpected path: $($m.ModuleBase)" }' | Out-Host
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "AU $env:AU_VERSION did not import from $auDir."
+            exit 1
+          }
+          Write-Host "AU $env:AU_VERSION checked against the pinned tree hash and installed."
+
+      # The one package installed here, pinned: its install script runs in this
+      # job, whose package hash publish trusts. A version on the community
+      # repository cannot be replaced once published. (AU needs no checksum.exe:
+      # every update.ps1 passes -ChecksumFor none, and Get-RemoteChecksum hashes
+      # with Get-FileHash.)
+      - name: Install the community validation extension
         run: |
           Set-ExecutionPolicy Bypass -Scope Process -Force
-          choco install checksum -y --no-progress
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Runs the community repository's nuspec rules (CPMR*) inside
           # 'choco pack', which AU calls - so a nuspec that the push endpoint
           # would refuse (e.g. CPMR0026, description over 4000 characters)
           # fails the build here instead of surfacing as a bare 409 Conflict
           # from push.chocolatey.org.
-          choco install chocolatey-community-validation.extension -y --no-progress
+          choco install chocolatey-community-validation.extension --version 0.2.0 -y --no-progress
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       # Validates the nuspec as committed, on every run - including the runs
@@ -227,16 +423,65 @@ jobs:
             exit 1
           }
 
-      - name: Run AU update (detect + repack if newer)
+      - name: Run AU update (detect, verify upstream signatures, repack if newer)
+        id: au
         env:
           # The unauthenticated GitHub API limit is 60 requests/hour metered per
           # IP address, which shared runners exhaust; the Actions token raises it
-          # to 1,000/hour for this repository.
+          # to 1,000/hour for this repository. gh reads it as well.
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          UPSTREAM_CHECK_FAILURES: ${{ needs.records.outputs.list }}
+          UPSTREAM_CHECK_FAILURES_DIR: ${{ runner.temp }}/new-records
         run: '& "./$env:PKG_DIR/update.ps1"'
 
+      # A rejected upstream file is recorded so the next scheduled runs fail at
+      # once instead of downloading it again. The cache keeps the new records plus
+      # the known ones for the same version; records of older versions are
+      # dropped, since update.ps1 only ever checks the newest. A run that only hit
+      # an old record saves nothing.
+      - name: Collect failure records
+        id: records
+        if: failure() && steps.au.outcome == 'failure'
+        env:
+          KNOWN: ${{ needs.records.outputs.list }}
+          NEW_DIR: ${{ runner.temp }}/new-records
+          OUT_DIR: ${{ runner.temp }}/upstream-check-failures
+        run: |
+          $new = @(Get-ChildItem -LiteralPath $env:NEW_DIR -File -ErrorAction SilentlyContinue)
+          if ($new.Count -eq 0) {
+            "added=false" | Out-File $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          New-Item -ItemType Directory -Path $env:OUT_DIR -Force | Out-Null
+          # <id>_<version>_<arch>_<hash>.txt; the id has no '_'.
+          $versions = @($new | ForEach-Object { $_.Name.Split('_')[1] })
+          foreach ($entry in $env:KNOWN.Substring('records:'.Length).Split(';', [System.StringSplitOptions]::RemoveEmptyEntries)) {
+            $parts = $entry.Split('=', 2)
+            # The records job already filtered the names; check again before one
+            # becomes a path here.
+            if ($parts[0] -cnotmatch '^[a-z0-9.-]+_[0-9.]+_[a-z0-9]+_[0-9a-f]{16}\.txt\z') { continue }
+            if ($parts[0].Split('_')[1] -notin $versions) { continue }
+            Set-Content -LiteralPath (Join-Path $env:OUT_DIR $parts[0]) -Value $parts[1] -NoNewline
+          }
+          $new | Copy-Item -Destination $env:OUT_DIR -Force
+          Write-Host "Recorded $($new.Count) rejected upstream file(s): $($new.Name -join ', ')"
+          "added=true" | Out-File $env:GITHUB_OUTPUT -Append
+
+      - name: Save failure records
+        if: failure() && steps.records.outputs.added == 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: ${{ runner.temp }}/upstream-check-failures
+          key: upstream-check-failures-${{ inputs.package }}-run-${{ github.run_id }}-${{ github.run_attempt }}
+
+      # The archive is hashed here, before anything else runs, and the hash is the
+      # only description of the package that test and publish trust. The id and
+      # version are read from the nuspec inside the .nupkg, the form the feed
+      # stores: choco pack may normalise the version (1.6 to 1.6.0).
       - name: Detect built package
         id: pkg
+        env:
+          ARCHIVE: ${{ runner.temp }}/package.zip
         run: |
           $nupkg = Get-ChildItem -Path "$env:PKG_DIR/*.nupkg" -ErrorAction SilentlyContinue |
                    Sort-Object LastWriteTime -Descending | Select-Object -First 1
@@ -245,63 +490,181 @@ jobs:
             "found=false" | Out-File $env:GITHUB_OUTPUT -Append
             exit 0
           }
-          $nuspec = Get-ChildItem -Path "$env:PKG_DIR/*.nuspec" | Select-Object -First 1
-          [xml]$ns = Get-Content $nuspec.FullName
+          $package = [System.IO.Compression.ZipFile]::OpenRead($nupkg.FullName)
+          try {
+            $spec = $package.Entries | Where-Object { $_.FullName -notmatch '/' -and $_.Name -like '*.nuspec' } | Select-Object -First 1
+            $reader = [System.IO.StreamReader]::new($spec.Open())
+            try { [xml]$ns = $reader.ReadToEnd() } finally { $reader.Dispose() }
+          } finally {
+            $package.Dispose()
+          }
+          # The package directory as AU left it: nuspec, tools and the .nupkg.
+          Compress-Archive -Path $env:PKG_DIR -DestinationPath $env:ARCHIVE -Force
+          $sha256 = (Get-FileHash -LiteralPath $env:ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()
           "found=true"                              | Out-File $env:GITHUB_OUTPUT -Append
           "id=$($ns.package.metadata.id)"           | Out-File $env:GITHUB_OUTPUT -Append
           "version=$($ns.package.metadata.version)" | Out-File $env:GITHUB_OUTPUT -Append
-          "nupkg=$($nupkg.FullName)"                | Out-File $env:GITHUB_OUTPUT -Append
-          Write-Host "Built $($ns.package.metadata.id) v$($ns.package.metadata.version)"
+          "sha256=$sha256"                          | Out-File $env:GITHUB_OUTPUT -Append
+          Write-Host "Built $($ns.package.metadata.id) v$($ns.package.metadata.version), archive SHA-256 $sha256"
+
+      - name: Upload package
+        if: steps.pkg.outputs.found == 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: package-${{ inputs.package }}
+          path: ${{ runner.temp }}/package.zip
+          retention-days: 7
+          if-no-files-found: error
+
+      # A dry run says what it did: without the warning, a run with no newer
+      # upstream version is green although nothing was built or test-installed.
+      - name: Dry run summary (nothing built)
+        if: inputs.dry-run && steps.pkg.outputs.found != 'true'
+        run: |
+          Write-Host "::warning::Dry run - upstream has no version newer than the nuspec, so nothing was built or test-installed."
+
+  # Runs the vendor installer as administrator. It holds no secret and a read-only
+  # token, and no later job reads anything from it but its success.
+  test:
+    needs: build
+    if: needs.build.outputs.found == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Download package
+        uses: actions/download-artifact@v6
+        with:
+          name: package-${{ inputs.package }}
+          path: ${{ runner.temp }}/artifact
+
+      - name: Check and unpack package
+        env:
+          ARCHIVE: ${{ runner.temp }}/artifact/package.zip
+          EXPECTED_SHA256: ${{ needs.build.outputs.artifact-sha256 }}
+          OUT_DIR: ${{ runner.temp }}/package
+        run: |
+          $actual = (Get-FileHash -LiteralPath $env:ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:EXPECTED_SHA256) {
+            Write-Error "The package archive hashes to $actual, build produced $env:EXPECTED_SHA256"
+            exit 1
+          }
+          Expand-Archive -LiteralPath $env:ARCHIVE -DestinationPath $env:OUT_DIR
 
       # Step outputs are passed through env: (not interpolated into the shell
       # body) so nothing is ever expanded straight into a run: command.
       - name: Test install / uninstall
-        if: steps.pkg.outputs.found == 'true'
         env:
-          PKG_ID: ${{ steps.pkg.outputs.id }}
-          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          PKG_ID: ${{ needs.build.outputs.id }}
+          PKG_VERSION: ${{ needs.build.outputs.version }}
+          PKG_SOURCE: ${{ runner.temp }}/package/${{ inputs.package }}
         run: |
-          $src = (Resolve-Path $env:PKG_DIR).Path
-          choco install $env:PKG_ID --version $env:PKG_VERSION -y --no-progress --source "$src"
+          choco install $env:PKG_ID --version $env:PKG_VERSION -y --no-progress --source "$env:PKG_SOURCE"
           if ($LASTEXITCODE -ne 0) { Write-Error "Install test failed"; exit 1 }
           choco uninstall $env:PKG_ID -y --no-progress
           if ($LASTEXITCODE -ne 0) { Write-Error "Uninstall test failed"; exit 1 }
 
+  publish:
+    needs: [build, test]
+    if: needs.build.outputs.found == 'true'
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Download package
+        uses: actions/download-artifact@v6
+        with:
+          name: package-${{ inputs.package }}
+          path: ${{ runner.temp }}/artifact
+
+      # The archive must be the one build hashed, and may only write into the
+      # package directory; the .nupkg inside must be the id and version build read
+      # from it.
+      - name: Check and unpack package
+        id: unpack
+        env:
+          ARCHIVE: ${{ runner.temp }}/artifact/package.zip
+          EXPECTED_SHA256: ${{ needs.build.outputs.artifact-sha256 }}
+          PKG_ID: ${{ needs.build.outputs.id }}
+          PKG_VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          $actual = (Get-FileHash -LiteralPath $env:ARCHIVE -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($actual -ne $env:EXPECTED_SHA256) {
+            Write-Error "The package archive hashes to $actual, build produced $env:EXPECTED_SHA256"
+            exit 1
+          }
+
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $root = (Resolve-Path .).Path
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($env:ARCHIVE)
+          try {
+            foreach ($entry in $zip.Entries) {
+              $name = $entry.FullName.Replace('\', '/')
+              $segments = $name.Split('/')
+              if ($name.StartsWith('/') -or $name.Contains(':') -or
+                  $segments -contains '..' -or $segments -contains '.git' -or
+                  -not $name.StartsWith("$env:PKG_DIR/")) {
+                Write-Error "The package archive holds an entry outside $env:PKG_DIR/: $name"
+                exit 1
+              }
+            }
+            foreach ($entry in $zip.Entries) {
+              if ($entry.FullName.EndsWith('/') -or $entry.FullName.EndsWith('\')) { continue }
+              $target = Join-Path $root $entry.FullName.Replace('\', '/')
+              New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+              [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target, $true)
+            }
+          } finally {
+            $zip.Dispose()
+          }
+
+          $nupkg = Get-ChildItem -Path "$env:PKG_DIR/*.nupkg" | Select-Object -First 1
+          $package = [System.IO.Compression.ZipFile]::OpenRead($nupkg.FullName)
+          try {
+            $spec = $package.Entries | Where-Object { $_.FullName -notmatch '/' -and $_.Name -like '*.nuspec' } | Select-Object -First 1
+            $reader = [System.IO.StreamReader]::new($spec.Open())
+            try { [xml]$ns = $reader.ReadToEnd() } finally { $reader.Dispose() }
+          } finally {
+            $package.Dispose()
+          }
+          if (-not ($ns.package.metadata.id -ceq $env:PKG_ID -and $ns.package.metadata.version -ceq $env:PKG_VERSION)) {
+            Write-Error "The .nupkg is $($ns.package.metadata.id) $($ns.package.metadata.version), build reported $env:PKG_ID $env:PKG_VERSION"
+            exit 1
+          }
+          "nupkg=$($nupkg.FullName)" | Out-File $env:GITHUB_OUTPUT -Append
+
       - name: Check Chocolatey status
-        if: steps.pkg.outputs.found == 'true'
         id: status
         env:
-          PKG_ID: ${{ steps.pkg.outputs.id }}
-          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          PKG_ID: ${{ needs.build.outputs.id }}
+          PKG_VERSION: ${{ needs.build.outputs.version }}
         run: |
           $s = ./scripts/Check-ChocolateyStatus.ps1 -PackageId $env:PKG_ID -PackageVersion $env:PKG_VERSION
           Write-Host "Status: $s"
           "status=$s" | Out-File $env:GITHUB_OUTPUT -Append
 
-      # A dry run says what it did: without the warning, a run with no newer
-      # upstream version is green although nothing was built or test-installed.
       - name: Dry run summary
         if: inputs.dry-run
         env:
-          PKG_FOUND: ${{ steps.pkg.outputs.found }}
-          PKG_ID: ${{ steps.pkg.outputs.id }}
-          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          PKG_ID: ${{ needs.build.outputs.id }}
+          PKG_VERSION: ${{ needs.build.outputs.version }}
           PKG_STATUS: ${{ steps.status.outputs.status }}
         run: |
-          if ($env:PKG_FOUND -eq 'true') {
-            Write-Host "::notice::Dry run - built and test-installed $env:PKG_ID $env:PKG_VERSION (status $env:PKG_STATUS); not pushed, not committed."
-          } else {
-            Write-Host "::warning::Dry run - upstream has no version newer than the nuspec, so nothing was built or test-installed."
-          }
+          Write-Host "::notice::Dry run - built and test-installed $env:PKG_ID $env:PKG_VERSION (status $env:PKG_STATUS); not pushed, not committed."
 
       # In a dry run the step is skipped, and the key is withheld as well, so a
       # mistake in the condition fails the push instead of publishing.
       - name: Push to Chocolatey
-        if: ${{ !inputs.dry-run && steps.pkg.outputs.found == 'true' && steps.status.outputs.status == 'PROCEED_WITH_PUSH' }}
+        if: ${{ !inputs.dry-run && steps.status.outputs.status == 'PROCEED_WITH_PUSH' }}
         id: push
         env:
           CHOCO_API_KEY: ${{ !inputs.dry-run && secrets.CHOCO_API_KEY || '' }}
-          NUPKG_PATH: ${{ steps.pkg.outputs.nupkg }}
+          NUPKG_PATH: ${{ steps.unpack.outputs.nupkg }}
         run: |
           # Preflight has already failed the run if CHOCO_API_KEY is empty;
           # here it is empty only in a dry run.
@@ -313,8 +676,8 @@ jobs:
       - name: Record successful push
         if: steps.push.outputs.pushed == 'true'
         env:
-          PKG_ID: ${{ steps.pkg.outputs.id }}
-          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          PKG_ID: ${{ needs.build.outputs.id }}
+          PKG_VERSION: ${{ needs.build.outputs.version }}
         run: |
           New-Item -ItemType Directory -Path logs -Force | Out-Null
           Add-Content -Path logs/pushed-versions.log -Value "$env:PKG_ID/$env:PKG_VERSION"
@@ -323,10 +686,10 @@ jobs:
       # version whose push failed is retried on the next run instead of being
       # silently left behind.
       - name: Commit version bump
-        if: ${{ !inputs.dry-run && steps.pkg.outputs.found == 'true' && (steps.push.outputs.pushed == 'true' || steps.status.outputs.status == 'SKIP_PUSH') }}
+        if: ${{ !inputs.dry-run && (steps.push.outputs.pushed == 'true' || steps.status.outputs.status == 'SKIP_PUSH') }}
         env:
-          PKG_ID: ${{ steps.pkg.outputs.id }}
-          PKG_VERSION: ${{ steps.pkg.outputs.version }}
+          PKG_ID: ${{ needs.build.outputs.id }}
+          PKG_VERSION: ${{ needs.build.outputs.version }}
         run: |
           git config user.name  "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

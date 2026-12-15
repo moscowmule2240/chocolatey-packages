@@ -64,6 +64,41 @@ Rules the answers must pass:
   its downloads against it. `au_BeforeUpdate` hashes both downloaded installers and
   fails the run when either differs from the service's value.
 
+### Signature check
+
+The service and the installers are the vendor's own delivery path, so a matching
+hash proves nothing about who built the file. When the service names a newer
+version, `au_BeforeUpdate` downloads both installers and builds the package only if
+each one:
+
+- hashes to the service's `sha256hash` (a mismatch is retried with the cache bypassed, and is not
+  recorded: it cannot be told apart from a broken delivery);
+- carries a `Valid` Authenticode signature whose signer has exactly
+  `CN=Google LLC`, `O=Google LLC`, `S=California`, `C=US`;
+- has `ProductVersion` equal to the new version and `ProductName` equal to
+  `Antigravity IDE` in its version resource.
+
+The service must also name different files for the two architectures; this is
+checked before downloading and not recorded. `L`, the serial, the issuing CA and the EV
+fields are not pinned, so a certificate renewal does not stop the updates while the
+legal entity stays the same. The installers do not name their architecture in
+anything signed (both are 32-bit Inno Setup stubs), so the architecture rests on
+the URL rule above.
+
+The check runs only on Windows; elsewhere `update.ps1` stops instead of skipping it.
+The helpers are in `scripts/UpstreamVerification.psm1`.
+
+A rejected file is recorded, and later runs fail at once without downloading the
+same version again. A failed download or a hash mismatch is not recorded. Each saved entry carries the
+records known so far for its version, so to clear a record after the cause is fixed, delete all of
+the package's entries (not `gh cache delete --all`, which also drops the AU
+module cache):
+
+```bash
+gh cache list --key upstream-check-failures-antigravity-ide-run- --json id --jq '.[].id' |
+  xargs -n 1 gh cache delete
+```
+
 Each request goes through the `Get-ValidatedContent` helper: a bad answer is treated
 exactly like a failed request and retried after 5s / 15s / 30s, each retry adding a
 cache-buster query param plus `Cache-Control: no-cache`. (`Invoke-WebRequest
@@ -80,6 +115,10 @@ cd antigravity-ide
 ./update.ps1                            # detect latest, rewrite url/checksum, repack
 ```
 
+`update.ps1` runs the signature check, so it needs Windows.
+
 Or fully by hand: download the new `Antigravity IDE.exe`, `shasum -a 256` it, and
 edit `tools/chocolateyinstall.ps1` (URL + checksum) and `<version>` in
-`antigravity-ide.nuspec`.
+`antigravity-ide.nuspec`. This skips the signature check, so run
+`Get-AuthenticodeSignature` on both installers and compare the signer and version
+resource with "Signature check" before publishing.

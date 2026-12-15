@@ -28,6 +28,55 @@ mise/
 └── README.md
 ```
 
+## Signature check
+
+The release's `digest` comes from the same place as the zip, so it proves nothing
+about who built it. When the release is newer than the nuspec, `au_BeforeUpdate`
+downloads both zips (about 170 MB) and builds the package only if each zip:
+
+- hashes to the asset's `digest` (a mismatch is retried with the cache bypassed,
+  and is not recorded: it cannot be told apart from a broken delivery);
+- has a GitHub attestation that `gh attestation verify --repo jdx/mise` accepts;
+- and, in that attestation, comes from
+  `jdx/mise/.github/workflows/release.yml` at `refs/tags/v<version>` on a
+  GitHub-hosted runner, was built on a `push`, is named
+  `mise-v<version>-windows-<arch>.zip` for its own digest, and comes from a commit
+  that `main` of `jdx/mise` contains.
+
+gh's own policy flags are not used: its messages do not tell a missing attestation
+from another signer or a network error, so the policy is read from its JSON. Only a
+genuine attestation that breaks the policy is recorded; when gh cannot verify at
+all (no attestation yet, an outage), the run fails without a record and the next
+run checks again.
+
+The last three close paths a stolen release token would otherwise have:
+`release.yml` also runs on `workflow_dispatch` with `finish_draft_tag` and then
+attests whatever bytes sit in the draft release; one provenance covers every asset
+of a release, so only the subject name ties a file to its architecture; and a tag
+on a commit pushed elsewhere builds and attests just as well. Anyone who can merge
+to `main` upstream can still produce a genuine attestation.
+
+A release that upstream finishes through the `finish_draft_tag` dispatch carries
+only a `workflow_dispatch` attestation, so the check rejects it and the package
+waits for the next release built on a tag push. That is the price of closing the
+draft path.
+
+minisign and GPG signatures are not used: the minisign key is written to a file in
+the same release workflow, so it guards against less than the attestation and stays
+usable once copied out.
+
+A local run needs `gh` signed in (`gh auth login`). The helpers are in
+`scripts/UpstreamVerification.psm1`. A rejected file is recorded, and later runs
+fail at once without downloading the same version again; a failed download or a
+hash mismatch is not recorded. Each saved entry carries the records known so far for its version, so to clear a record after
+the cause is fixed, delete all of the package's entries (not
+`gh cache delete --all`, which also drops the AU module cache):
+
+```bash
+gh cache list --key upstream-check-failures-mise-run- --json id --jq '.[].id' |
+  xargs -n 1 gh cache delete
+```
+
 ## Architectures
 
 Two: `x64` and `arm64`. Upstream publishes no 32-bit Windows build.
@@ -118,9 +167,8 @@ Notes from this run:
 
 ## Maintenance notes
 
-- Checksums come from each release asset's `digest` field, so a version bump
-  needs no download. `Get-RemoteChecksum` is only the fallback for a release that
-  publishes no digest.
+- Checksums are the hashes of the downloaded zips, checked against each release
+  asset's `digest` when the release publishes one (see "Signature check").
 - The archive's layout (`mise\bin\mise.exe`, `mise\bin\mise-shim.exe`) is fixed,
   so the install script checks for both files instead of searching for them. If
   upstream changes the layout, the install fails with the missing path.

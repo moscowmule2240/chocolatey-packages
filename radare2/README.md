@@ -12,6 +12,15 @@ The package installs the official per-architecture archive:
 also carries `r2blob`, `wasi`, `ios-sdk` and `android-sdk` archives, so
 `update.ps1` matches asset names exactly rather than by prefix.
 
+## Signature check
+
+None. radare2 publishes no signature for its release archives: the release carries
+`checksums.txt`, which comes from the same release as the archives and is not
+signed, and no GitHub attestation (checked 2026-12-16). The update therefore trusts
+the GitHub release as it is: the checksum is the asset's `digest`, and anyone who can
+publish a release upstream can get a package built. The packages that can be
+checked are listed in the root README, "What each update verifies".
+
 ## Architectures
 
 Three: `w64`, `w32` and `w64-arm64`. Scoop covers the first two only.

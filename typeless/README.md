@@ -37,10 +37,11 @@ also publishes an auto-update feed next to the installers:
 
 Each feed carries the version, the exact artifact filename and its **sha512**, so
 `update.ps1` reads both rather than scraping the marketing site. Nothing is guessed —
-the filename comes from the feed's `path:`, and the checksum is the feed's own digest
-(base64 in the feed, converted to hex for Chocolatey). That also means a new release
-costs no bandwidth: there is no need to download ~270 MB of installers to re-hash
-them.
+the filename comes from the feed's `path:` and must be exactly
+`Typeless-<version>-<arch>-Setup.exe`, and the checksum is the feed's own digest
+(base64 in the feed, converted to hex for Chocolatey). The feed comes from the same
+place as the installers, so the package is built only after the checks in
+"Signature check" below.
 
 Two upstream quirks worth knowing about:
 
@@ -58,6 +59,39 @@ release up once both sides have landed.
 
 The installer is **NSIS 3.04** (electron-builder's default Windows target), so the
 silent switch is `/S` for both install and uninstall.
+
+## Signature check
+
+When the feeds name a newer version, `au_BeforeUpdate` downloads both installers
+(about 400 MB together) and builds the package only if each one:
+
+- hashes to the feed's `sha512` (a mismatch is retried with the cache bypassed, and
+  is not recorded: it cannot be told apart from a broken delivery);
+- carries a `Valid` Authenticode signature whose signer has exactly
+  `CN=Simply LLC`, `O=Simply LLC`, `S=California`, `C=US`;
+- has `ProductVersion` equal to the new version and `ProductName` equal to
+  `Typeless` in its version resource.
+
+The feed must also name different files for the two architectures; this is
+checked before downloading and not recorded. `L`, the serial and the issuing CA are not
+pinned, so a certificate renewal or an office move does not stop the updates while
+the legal entity stays the same. The installers do not name their architecture in
+anything signed (both are 32-bit NSIS stubs), so the architecture rests on the
+feed's file names.
+
+The check runs only on Windows; elsewhere `update.ps1` stops instead of skipping it.
+The helpers are in `scripts/UpstreamVerification.psm1`.
+
+A rejected file is recorded, and later runs fail at once without downloading the
+same version again. A failed download or a hash mismatch is not recorded. Each saved entry carries the
+records known so far for its version, so to clear a record after the cause is fixed, delete all of
+the package's entries (not `gh cache delete --all`, which also drops the AU
+module cache):
+
+```bash
+gh cache list --key upstream-check-failures-typeless-run- --json id --jq '.[].id' |
+  xargs -n 1 gh cache delete
+```
 
 ## Install behaviour — this is a per-user install
 
@@ -102,9 +136,14 @@ cd typeless
 ./update.ps1                            # detect latest, rewrite url/checksum, repack
 ```
 
+`update.ps1` runs the signature check, so it needs Windows.
+
 Or fully by hand: read the new version, filename and base64 `sha512` out of
 `latest.yml` / `arm64.yml`, convert each digest to hex, and edit
 `tools/chocolateyinstall.ps1` (URLs + checksums) and `<version>` in `typeless.nuspec`.
+This skips the signature check, so run `Get-AuthenticodeSignature` on both
+installers and compare the signer and version resource with "Signature check"
+before publishing.
 
 ```bash
 # base64 sha512 from the feed -> the hex form Chocolatey expects
