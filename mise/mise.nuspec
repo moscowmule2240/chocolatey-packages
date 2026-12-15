@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="utf-8"?>
+<package xmlns="http://schemas.microsoft.com/packaging/2015/06/nuspec.xsd">
+  <metadata>
+    <id>mise</id>
+    <version>2026.12.9</version>
+    <packageSourceUrl>https://github.com/moscowmule2240/chocolatey-packages/tree/main/mise</packageSourceUrl>
+    <owners>moscowmule2240</owners>
+
+    <title>mise-en-place</title>
+    <authors>Jeff Dickey</authors>
+    <projectUrl>https://mise.jdx.dev/</projectUrl>
+    <iconUrl>https://cdn.jsdelivr.net/gh/jdx/mise@main/docs/public/logo.svg</iconUrl>
+    <copyright>Copyright (c) 2025 Jeff Dickey</copyright>
+    <licenseUrl>https://github.com/jdx/mise/blob/main/LICENSE</licenseUrl>
+    <requireLicenseAcceptance>false</requireLicenseAcceptance>
+    <projectSourceUrl>https://github.com/jdx/mise</projectSourceUrl>
+    <docsUrl>https://mise.jdx.dev/getting-started.html</docsUrl>
+    <bugTrackerUrl>https://github.com/jdx/mise/issues</bugTrackerUrl>
+    <tags>mise asdf version-manager dev-tools env-vars task-runner cli foss</tags>
+    <summary>The front-end to your dev env: dev tools, environment variables and tasks in one CLI.</summary>
+    <description><![CDATA[
+mise (pronounced "meez", short for "mise-en-place") is a polyglot development environment manager.
+
+- Like [asdf](https://asdf-vm.com), nvm or pyenv, but for any language, it manages [dev tools](https://mise.jdx.dev/dev-tools/) such as node, python, java, go, terraform and hundreds more.
+- Like [direnv](https://direnv.net), it manages [environment variables](https://mise.jdx.dev/environments/) per project directory.
+- Like make, it runs [tasks](https://mise.jdx.dev/tasks/) to build and test projects.
+
+**What this package installs**
+
+The official Windows build from the GitHub release, unpacked as a portable package: `mise.exe` and `mise-shim.exe` side by side, which is the layout mise expects. The install script picks the archive for the machine: x64, or ARM64 on Windows on ARM. mise publishes no 32-bit Windows build, so the install stops on a 32-bit system and with `--x86`.
+
+Only `mise` is put on the `PATH`. `mise-shim.exe` is not a command: it is the template mise copies to create its own `.exe` shims (`windows_shim_mode = "exe"`, the default), so it has no Chocolatey shim.
+
+**Updates**
+
+mise's own `self-update` is turned off for this install, so that Chocolatey stays in charge of the files it installed; update mise through Chocolatey. After an upgrade, run `mise reshim --force` once so that existing shims are rebuilt from the new `mise-shim.exe`; `mise doctor` reports shims built from an older one.
+
+**Getting started**
+
+Activate mise in PowerShell by adding this line to your profile (`$PROFILE`):
+
+```
+(&mise activate pwsh) | Out-String | Invoke-Expression
+```
+
+Then install a tool and make it the global default:
+
+```
+mise use --global node@22
+node -v
+```
+
+Documentation: https://mise.jdx.dev/getting-started.html
+]]></description>
+    <releaseNotes>https://github.com/jdx/mise/releases</releaseNotes>
+  </metadata>
+  <files>
+    <file src="tools\**" target="tools" />
+  </files>
+</package>
